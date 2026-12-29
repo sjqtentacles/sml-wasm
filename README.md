@@ -27,7 +27,8 @@ integer core of it, end to end:
   indices. Numeric index literals are range-checked (0 .. 2^31-1) via
   arbitrary-precision scanning, so an out-of-range index raises `Wat` instead
   of leaking an `Overflow` — the same result on 32-bit-int MLton and
-  63-bit Poly/ML.
+  63-bit Poly/ML. Unknown or malformed module fields and input after the module
+  raise `Wat`; `type`, `memory`, `table`, `elem` and `data` fields are ignored.
 - **`Interp`** — a structured stack-machine interpreter. It executes an
   exported (or indexed) function over a list of argument values and returns the
   result value(s). Because it consumes the same `module` AST, binary and text
@@ -165,7 +166,7 @@ make all-tests   # both
 make example     # run the demo
 ```
 
-Both compilers report `192 passed, 0 failed`, with byte-identical output.
+Both compilers report `227 passed, 0 failed`, with byte-identical output.
 
 ## Layout
 

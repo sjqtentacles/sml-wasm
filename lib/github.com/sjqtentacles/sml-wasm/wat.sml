@@ -144,7 +144,7 @@ struct
               in lp (skip (i + 2), acc) end
             else if c = #"(" andalso i + 1 < n andalso String.sub (s, i + 1) = #";" then
               let fun skip (j, depth) =
-                    if j + 1 >= n then n
+                    if j + 1 >= n then raise Wat "unterminated block comment"
                     else if String.sub (s, j) = #"(" andalso String.sub (s, j + 1) = #";"
                       then skip (j + 2, depth + 1)
                     else if String.sub (s, j) = #";" andalso String.sub (s, j + 1) = #")"
@@ -162,6 +162,8 @@ struct
                     else if d = #"\\" andalso j + 1 < n then
                       let val (next, text) = escape (s, j + 1)
                       in rd (next, List.revAppend (String.explode text, cs)) end
+                    else if Char.ord d < 32 orelse Char.ord d = 127
+                      then raise Wat "control character in string literal"
                     else rd (j + 1, d :: cs)
                   end
                 val (j, str) = rd (i + 1, [])
@@ -174,7 +176,7 @@ struct
                   then j else rd (j + 1)
                 val j = rd i
               in
-                if j = i then lp (i + 1, acc)   (* skip stray char, never loop *)
+                if j = i then raise Wat "stray ';'"
                 else lp (j, ATOM (String.substring (s, i, j - i)) :: acc)
               end
           end
@@ -210,8 +212,8 @@ struct
     case items of
       (A nm) :: rest =>
         if String.isPrefix "$" nm
-        then (case rest of t :: _ => [(SOME nm, parseValtype t)]
-                         | [] => raise Wat "named param/local without a type")
+        then (case rest of [t] => [(SOME nm, parseValtype t)]
+                         | _ => raise Wat "a named param/local takes exactly one type")
         else List.map (fn it => (NONE, parseValtype it)) items
     | _ => List.map (fn it => (NONE, parseValtype it)) items
 
@@ -282,6 +284,12 @@ struct
         case peekTok () of
           SOME (A a) => if String.isPrefix "$" a then (ignore (adv ()); SOME a) else NONE
         | _ => NONE
+      (* the optional label repeated after `end` or `else` *)
+      fun closeLabel l =
+        case readLabel () of
+          NONE => ()
+        | SOME a => if l = SOME a then ()
+                    else raise Wat ("label does not match its block: " ^ a)
       fun readBlockType () =
         let
           fun decls (ps, rs) =
@@ -317,19 +325,22 @@ struct
           "block" =>
             let val l = readLabel () val bt = readBlockType ()
                 val (b, term) = seq (l :: labels)
-            in if term = "end" then Block (bt, b) else raise Wat "expected 'end' for block" end
+            in if term = "end" then (closeLabel l; Block (bt, b))
+               else raise Wat "expected 'end' for block" end
         | "loop" =>
             let val l = readLabel () val bt = readBlockType ()
                 val (b, term) = seq (l :: labels)
-            in if term = "end" then Loop (bt, b) else raise Wat "expected 'end' for loop" end
+            in if term = "end" then (closeLabel l; Loop (bt, b))
+               else raise Wat "expected 'end' for loop" end
         | "if" =>
             let
               val l = readLabel () val bt = readBlockType ()
               val (thn, term) = seq (l :: labels)
+              val () = closeLabel l
               val els =
                 case term of
                   "else" => let val (e, t2) = seq (l :: labels)
-                            in if t2 = "end" then e
+                            in if t2 = "end" then (closeLabel l; e)
                                else raise Wat "expected 'end' after else" end
                 | "end" => []
                 | _ => raise Wat "expected 'else' or 'end' for if"
@@ -411,7 +422,11 @@ struct
     let
       val fields =
         case parseSexps (tokenize src) of
-          (L (A "module" :: fs)) :: _ => fs
+          [L (A "module" :: fs)] =>
+            (case fs of
+               (A nm) :: rest => if String.isPrefix "$" nm then rest else fs
+             | _ => fs)
+        | (L (A "module" :: _)) :: _ => raise Wat "unexpected input after the module"
         | _ => raise Wat "expected a top-level (module ...)"
 
       fun nameOf rest =
@@ -469,9 +484,15 @@ struct
         | (L (A "export" :: [S name, target])) :: more =>
             build (more, fi, gi, types, funcs, globs, exportTarget (name, target) :: exps, start)
         | (L (A "start" :: [A r])) :: more =>
-            build (more, fi, gi, types, funcs, globs, exps, SOME (funcTop r))
-        | _ :: more =>   (* (type ...), (memory ...), (table ...), comments handled, etc. *)
-            build (more, fi, gi, types, funcs, globs, exps, start)
+            if Option.isSome start then raise Wat "more than one start field"
+            else build (more, fi, gi, types, funcs, globs, exps, SOME (funcTop r))
+        | (L (A kw :: _)) :: more =>
+            if List.exists (fn k => k = kw) ["type", "memory", "table", "elem", "data"]
+            then build (more, fi, gi, types, funcs, globs, exps, start)  (* ignored *)
+            else if kw = "export" orelse kw = "start"
+              then raise Wat ("malformed " ^ kw ^ " field")
+            else raise Wat ("unsupported module field: " ^ kw)
+        | _ => raise Wat "expected a module field"
     in
       build (fields, 0, 0, [], [], [], [], NONE)
     end

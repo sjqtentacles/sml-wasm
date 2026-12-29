@@ -33,7 +33,9 @@ struct
       fun loop (v, acc) =
         let
           val byte    = IntInf.toInt (IntInf.andb (v, 0x7F))
-          val v'      = IntInf.~>> (v, 0w7)           (* arithmetic shift *)
+          (* floor (v / 128).  IntInf.~>> would do, but Poly/ML 5.9.2's
+             truncates toward zero for negatives past about -2^62. *)
+          val v'      = IntInf.div (v, 128)
           val signSet = byte >= 0x40                  (* payload bit 6 set *)
           val done    = (v' = 0  andalso not signSet)
                         orelse (v' = ~1 andalso signSet)
