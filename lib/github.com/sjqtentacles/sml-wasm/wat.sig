@@ -16,8 +16,10 @@ signature WAT =
 sig
   (* Raised with a human-readable reason on a parse/resolution error, including
      a malformed or out-of-range (> 2^31-1) numeric index literal, an unknown
-     or malformed module field, and anything after the module.  `type`,
-     `memory`, `table`, `elem` and `data` fields are accepted but ignored. *)
+     or malformed module field, and anything after the module.  `type`, `rec`,
+     `memory`, `table`, `tag`, `elem` and `data` fields are accepted but
+     ignored, and so are annotations, `(@name ...)`, beside a module's fields
+     or the module itself. *)
   exception Wat of string
 
   (* Parse a `.wat` source string into a module AST. *)

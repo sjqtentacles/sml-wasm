@@ -588,6 +588,17 @@ struct
                    ("(; a (; b ;) ;) (module $m (type (func)) (memory 1) (table 1 funcref)\
                     \ (elem) (data) " ^ f ^ " (export \"f\" (func $f))) ;; end"))
 
+      val () = checkStringList "tag and rec fields are ignored"
+                 (["f"], exportNames
+                   ("(module (rec (type $t (func))) (tag $e (param i32)) " ^ f
+                    ^ " (export \"f\" (func $f)))"))
+      val () = checkStringList "annotations are ignored"
+                 (["f"], exportNames
+                   ("(@a) (module (@custom \"x\" \"y\") " ^ f
+                    ^ " (@b (c \"d\") e) (export \"f\" (func $f))) (@producers)"))
+      val () = rejects "annotation without a name" ("(module (@ x) " ^ f ^ ")")
+      val () = rejects "only an annotation" "(@module)"
+
       val () = section "labels after end and else"
       fun runBody body =
         Interp.run (Wat.parse ("(module (func (export \"f\") (result i32) " ^ body ^ "))"), "f", [])

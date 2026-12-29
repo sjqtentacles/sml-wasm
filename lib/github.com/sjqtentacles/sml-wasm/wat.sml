@@ -418,10 +418,14 @@ struct
         | _ => raise Wat "unsupported global initializer (expected a constant)"
     in ({ typ = typ, mut = mut, init = init }, inlExps) end
 
+  (* an annotation, `(@name ...)`, which never changes a module's meaning *)
+  fun isAnnotation (L (A kw :: _)) = String.isPrefix "@" kw andalso String.size kw > 1
+    | isAnnotation _ = false
+
   fun parse src =
     let
       val fields =
-        case parseSexps (tokenize src) of
+        case List.filter (not o isAnnotation) (parseSexps (tokenize src)) of
           [L (A "module" :: fs)] =>
             (case fs of
                (A nm) :: rest => if String.isPrefix "$" nm then rest else fs
@@ -486,8 +490,10 @@ struct
         | (L (A "start" :: [A r])) :: more =>
             if Option.isSome start then raise Wat "more than one start field"
             else build (more, fi, gi, types, funcs, globs, exps, SOME (funcTop r))
-        | (L (A kw :: _)) :: more =>
-            if List.exists (fn k => k = kw) ["type", "memory", "table", "elem", "data"]
+        | (field as L (A kw :: _)) :: more =>
+            if isAnnotation field
+               orelse List.exists (fn k => k = kw)
+                        ["type", "rec", "memory", "table", "tag", "elem", "data"]
             then build (more, fi, gi, types, funcs, globs, exps, start)  (* ignored *)
             else if kw = "export" orelse kw = "start"
               then raise Wat ("malformed " ^ kw ^ " field")
