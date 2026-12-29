@@ -16,6 +16,10 @@ struct
       val s = if m >= 0x80000000 then m - 0x100000000 else m
     in Int32.fromLarge s end
 
+  (* Locals are declared as (count, type) runs, so a few bytes can ask for
+     2^32-1 of them.  50,000 per function is the limit other engines use. *)
+  val maxLocals = 50000
+
   fun decode vec =
     let
       val len = Word8Vector.length vec
@@ -32,17 +36,29 @@ struct
         if !pos >= len then raise Decode "unexpected end of input"
         else Word8.toInt (Word8Vector.sub (vec, !pos))
 
-      fun uLEB () =
-        let val (v, next) = Leb128.decodeU (vec, !pos)
+      fun leb decoder =
+        let val (v, next) = decoder (vec, !pos)
                             handle _ => raise Decode "malformed LEB128"
         in pos := next; v end
 
-      fun sLEB () =
-        let val (v, next) = Leb128.decodeS (vec, !pos)
-                            handle _ => raise Decode "malformed LEB128"
-        in pos := next; v end
+      fun u32 () = leb (Leb128.decodeUN 32)
+      fun sLEB bits = leb (Leb128.decodeSN bits)
 
-      fun uInt () = IntInf.toInt (uLEB ())
+      (* counts, sizes and indices are held as [int], so the limit is 2^31-1
+         on every compiler *)
+      fun toIndex n =
+        if n >= 0 andalso n <= 0x7FFFFFFF then IntInf.toInt n
+        else raise Decode "integer too large"
+
+      fun uInt () = toIndex (u32 ())
+
+      (* the end of a [size]-byte region starting here *)
+      fun regionEnd (what, size) =
+        if size > len - !pos then raise Decode (what ^ " extends past end of input")
+        else !pos + size
+
+      fun checkEnd (what, stop) =
+        if !pos = stop then () else raise Decode (what ^ " size mismatch")
 
       fun readVec f =
         let
@@ -72,7 +88,7 @@ struct
           if b = 0x40 then (ignore (u8 ()); BTEmpty)
           else if b = 0x7F orelse b = 0x7E orelse b = 0x7D orelse b = 0x7C
             then BTVal (readValtype ())
-          else BTType (IntInf.toInt (sLEB ()))
+          else BTType (toIndex (sLEB 33))
         end
 
       (* parse instructions up to (and consuming) an `end` (0x0B) or `else`
@@ -89,20 +105,26 @@ struct
             end
         in loop [] end
 
+      (* as parseInstrs, where only `end` may close the sequence *)
+      and parseToEnd () =
+        case parseInstrs () of
+          (body, 0x0B) => body
+        | _ => raise Decode "unexpected else"
+
       and parseOne opc =
         case opc of
           0x00 => Unreachable
         | 0x01 => Nop
         | 0x02 => let val bt = readBlockType ()
-                      val (body, _) = parseInstrs ()
+                      val body = parseToEnd ()
                   in Block (bt, body) end
         | 0x03 => let val bt = readBlockType ()
-                      val (body, _) = parseInstrs ()
+                      val body = parseToEnd ()
                   in Loop (bt, body) end
         | 0x04 => let
                     val bt = readBlockType ()
                     val (thn, term) = parseInstrs ()
-                    val els = if term = 0x05 then #1 (parseInstrs ()) else []
+                    val els = if term = 0x05 then parseToEnd () else []
                   in If (bt, thn, els) end
         | 0x0C => Br   (uInt ())
         | 0x0D => BrIf (uInt ())
@@ -115,8 +137,8 @@ struct
         | 0x22 => LocalTee  (uInt ())
         | 0x23 => GlobalGet (uInt ())
         | 0x24 => GlobalSet (uInt ())
-        | 0x41 => I32Const (toI32 (sLEB ()))
-        | 0x42 => I64Const (sLEB ())
+        | 0x41 => I32Const (toI32 (sLEB 32))
+        | 0x42 => I64Const (sLEB 64)
         (* i32 comparisons *)
         | 0x45 => I32Eqz | 0x46 => I32Eq  | 0x47 => I32Ne
         | 0x48 => I32LtS | 0x49 => I32LtU | 0x4A => I32GtS | 0x4B => I32GtU
@@ -151,14 +173,19 @@ struct
       fun readLimits () =
         let val flag = u8 ()
         in case flag of
-             0x00 => ignore (uInt ())
-           | 0x01 => (ignore (uInt ()); ignore (uInt ()))
+             0x00 => ignore (u32 ())
+           | 0x01 => (ignore (u32 ()); ignore (u32 ()))
            | _ => raise Decode "bad limits flag"
         end
 
       fun readTabletype () = (ignore (u8 ()); readLimits ())  (* elemtype + limits *)
 
-      (* returns true iff the import is a function import *)
+      datatype import = ImpFunc | ImpGlobal of global | ImpOther
+
+      fun readMut () =
+        case u8 () of 0x00 => Const | 0x01 => Var
+                    | _ => raise Decode "bad mutability"
+
       fun readImport () =
         let
           val _ = readName ()   (* module name  *)
@@ -166,20 +193,21 @@ struct
           val kind = u8 ()
         in
           case kind of
-            0x00 => (ignore (uInt ()); true)            (* func: typeidx *)
-          | 0x01 => (readTabletype (); false)
-          | 0x02 => (readLimits (); false)
-          | 0x03 => (ignore (readValtype ()); ignore (u8 ()); false) (* global *)
+            0x00 => (ignore (uInt ()); ImpFunc)         (* func: typeidx *)
+          | 0x01 => (readTabletype (); ImpOther)
+          | 0x02 => (readLimits (); ImpOther)
+          | 0x03 =>                                     (* global *)
+              let val typ = readValtype ()
+                  val mut = readMut ()
+              in ImpGlobal { typ = typ, mut = mut, init = importedGlobalInit } end
           | _ => raise Decode "bad import kind"
         end
 
       fun readGlobal () =
         let
           val typ = readValtype ()
-          val m   = u8 ()
-          val mut = case m of 0x00 => Const | 0x01 => Var
-                            | _ => raise Decode "bad mutability"
-          val (init, _) = parseInstrs ()
+          val mut = readMut ()
+          val init = parseToEnd ()
         in { typ = typ, mut = mut, init = init } end
 
       fun readExport () =
@@ -195,26 +223,28 @@ struct
       fun readLocals () =
         let
           val ndecls = uInt ()
-          fun loop (0, acc) = List.concat (List.rev acc)
-            | loop (k, acc) =
+          fun loop (0, _, acc) = List.concat (List.rev acc)
+            | loop (k, room, acc) =
                 let val cnt = uInt ()
                     val vt  = readValtype ()
-                in loop (k - 1, List.tabulate (cnt, fn _ => vt) :: acc) end
-        in loop (ndecls, []) end
+                    val ()  = if cnt > room then raise Decode "too many locals" else ()
+                in loop (k - 1, room - cnt, List.tabulate (cnt, fn _ => vt) :: acc) end
+        in loop (ndecls, maxLocals, []) end
 
       fun readCode () =
         let
           val size    = uInt ()
-          val codeEnd = !pos + size
+          val codeEnd = regionEnd ("function body", size)
           val locals  = readLocals ()
-          val (body, _) = parseInstrs ()
-          val () = pos := codeEnd
+          val body = parseToEnd ()
+          val () = checkEnd ("function body", codeEnd)
         in { locals = locals, body = body } end
 
       (* accumulators *)
       val types       = ref ([] : functype list)
       val funcTypeIdx = ref ([] : int list)
       val codeEntries = ref ([] : { locals : valtype list, body : instr list } list)
+      val impGlobals  = ref ([] : global list)
       val globals     = ref ([] : global list)
       val exports     = ref ([] : export list)
       val start       = ref (NONE : int option)
@@ -229,18 +259,31 @@ struct
       val () = if ver = [0x01, 0x00, 0x00, 0x00] then ()
                else raise Decode "unsupported binary version"
 
-      fun sections () =
+      (* Known sections appear at most once, in this order; data count (12)
+         sits between element (9) and code (10).  Custom sections (0) may
+         appear anywhere. *)
+      fun rank id = case id of 12 => 10 | 10 => 11 | 11 => 12 | _ => id
+
+      fun sections last =
         if atEnd () then ()
         else
           let
             val id     = u8 ()
             val size   = uInt ()
-            val secEnd = !pos + size
+            val secEnd = regionEnd ("section", size)
+            val ordered = id >= 1 andalso id <= 12
+            val () = if ordered andalso rank id <= last
+                     then raise Decode "section out of order or repeated" else ()
             val () =
               (case id of
                  1  => types := readVec readFunctype
-               | 2  => numImported := length (List.filter (fn b => b)
-                                                  (readVec readImport))
+               | 2  =>
+                   let val imps = readVec readImport
+                   in numImported :=
+                        length (List.filter (fn ImpFunc => true | _ => false) imps);
+                      impGlobals :=
+                        List.mapPartial (fn ImpGlobal g => SOME g | _ => NONE) imps
+                   end
                | 3  => funcTypeIdx := readVec uInt
                | 4  => ignore (readVec readTabletype)
                | 5  => ignore (readVec readLimits)
@@ -248,11 +291,11 @@ struct
                | 7  => exports := readVec readExport
                | 8  => start := SOME (uInt ())
                | 10 => codeEntries := readVec readCode
-               | _  => ())                            (* custom/elem/data/... *)
-            val () = pos := secEnd
-          in sections () end
+               | _  => pos := secEnd)                 (* custom/elem/data/... *)
+            val () = checkEnd ("section", secEnd)
+          in sections (if ordered then rank id else last) end
 
-      val () = sections ()
+      val () = sections 0
 
       (* stitch function section + code section into defined functions *)
       val () = if length (!funcTypeIdx) = length (!codeEntries) then ()
@@ -265,7 +308,7 @@ struct
     in
       { types            = !types
       , funcs            = funcs
-      , globals          = !globals
+      , globals          = !impGlobals @ !globals
       , exports          = !exports
       , start            = !start
       , numImportedFuncs = !numImported }

@@ -391,6 +391,173 @@ struct
                  (fn () => Interp.run (om, "divs", [I32 1, I32 0]))
       val () = checkRaises "unknown export traps"
                  (fn () => Interp.run (om, "nope", [I32 1, I32 0]))
+
+      (* ============== Branches and the operand stack ============== *)
+      val () = section "branch unwinding"
+      fun runF body =
+        Interp.run (Wat.parse ("(module (func (export \"f\") (result i32) " ^ body ^ "))"), "f", [])
+      val () = checkVals "br out of block drops extra operands"
+                 ([I32 17], runF "i32.const 10 block (result i32) i32.const 99 i32.const 7 br 0 end i32.add")
+      val () = checkVals "br out of an empty-typed block"
+                 ([I32 10], runF "i32.const 10 block i32.const 99 br 0 end")
+      val () = checkVals "br through two blocks"
+                 ([I32 17], runF "i32.const 10 block (result i32) i32.const 1 block i32.const 2 i32.const 7 br 1 end end i32.add")
+      val () = checkVals "br out of if"
+                 ([I32 17], runF "i32.const 10 i32.const 1 if (result i32) i32.const 99 i32.const 7 br 0 else i32.const 0 end i32.add")
+      val () = checkVals "br to loop drops operands each time round"
+                 ([I32 5], runF ("(local i32) i32.const 5 loop i32.const 99 local.get 0 i32.const 1 i32.add local.tee 0 "
+                                 ^ "i32.const 3 i32.lt_s br_if 0 drop end"))
+      val () = checkVals "br with two block results"
+                 ([I32 3], runF "block (result i32 i32) i32.const 9 i32.const 1 i32.const 2 br 0 end i32.add")
+      val () = checkVals "br from a block that consumed its parameter"
+                 ([I32 4], runF "i32.const 4 i32.const 1 block (param i32) drop br 0 end")
+      val () = checkVals "return ignores extra operands"
+                 ([I32 7], runF "i32.const 1 i32.const 7 return")
+
+      (* ============== Wat: numbers are whole tokens ============== *)
+      val () = section "wat number tokens"
+      fun const k = runF ("i32.const " ^ k)
+      fun const64 k =
+        Interp.run (Wat.parse ("(module (func (export \"f\") (result i64) i64.const " ^ k ^ "))"), "f", [])
+      val () = checkVals "digit separators" ([I32 1000], const "1_000")
+      val () = checkVals "hex with separator" ([I32 65535], const "0xff_FF")
+      val () = checkVals "i32 lowest" ([I32 ~2147483648], const "-2147483648")
+      val () = checkVals "i32 highest unsigned" ([I32 ~1], const "4294967295")
+      val () = checkVals "i64 lowest" ([I64 ~9223372036854775808], const64 "-9223372036854775808")
+      val () = checkVals "i64 highest unsigned" ([I64 ~1], const64 "18446744073709551615")
+      val () = List.app
+                 (fn k => checkWatFails ("i32.const " ^ k ^ " rejected") (fn () => const k))
+                 ["12abc", "~5", "1__0", "_1", "1_", "0x", "0xg", "-", "--1",
+                  "4294967296", "-2147483649"]
+      val () = checkWatFails "i64.const 2^64 rejected" (fn () => const64 "18446744073709551616")
+      val () = checkWatFails "i64.const -2^63-1 rejected" (fn () => const64 "-9223372036854775809")
+      val () = checkVals "hex local index"
+                 ([I32 20],
+                  Interp.run
+                    (Wat.parse
+                       "(module (func (export \"f\") (param i32) (param i32) (result i32)\
+                       \ local.get 0x1))",
+                     "f", [I32 10, I32 20]))
+      val () = checkWatFails "local index 0junk rejected" (fn () => Wat.parse (localIdxWat "0junk"))
+      val () = checkWatFails "global initializer literal checked"
+                 (fn () => Wat.parse "(module (global i32 (i32.const 4294967296)))")
+
+      (* ============== Wat: string escapes ============== *)
+      val () = section "wat string escapes"
+      fun exportName lit =
+        #name (hd (#exports (Wat.parse ("(module (func (export \"" ^ lit ^ "\")))"))))
+      val () = checkString "hex pair" ("add", exportName "\\61dd")
+      val () = checkString "simple escapes" ("\t\n\r\"'\\", exportName "\\t\\n\\r\\\"\\'\\\\")
+      val () = checkString "\\u{41}" ("A", exportName "\\u{41}")
+      val () = checkString "\\u{20AC}" ("\226\130\172", exportName "\\u{20AC}")
+      val () = checkString "\\u{10FFFF}" ("\244\143\191\191", exportName "\\u{10FFFF}")
+      val () = List.app
+                 (fn e => checkWatFails (e ^ " rejected") (fn () => exportName e))
+                 ["\\q", "\\6", "\\6g", "\\u41", "\\u{}", "\\u{41", "\\u{D800}", "\\u{110000}"]
+
+      (* ============== Decode: widths, sizes, ordering ============== *)
+      val () = section "decode strictness"
+      val header = [0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00]
+      fun decodeBody xs = Decode.decode (bytes (header @ xs))
+      (* the documented exception, not a leaked Overflow *)
+      fun checkDecodeFails name xs =
+        check name ((ignore (decodeBody xs); false)
+                    handle Decode.Decode _ => true | _ => false)
+      fun checkDecodes name xs =
+        check name ((ignore (decodeBody xs); true) handle _ => false)
+      (* a single () -> () function with the given code-entry bytes *)
+      fun oneFunc entry =
+        [0x01,0x04,0x01,0x60,0x00,0x00, 0x03,0x02,0x01,0x00,
+         0x0A, length entry + 2, 0x01, length entry] @ entry
+      fun checkLebFails name thunk =
+        check name ((ignore (thunk ()); false) handle Leb128.Leb128 _ => true | _ => false)
+      val () = checkLarge "decodeUN 32 highest"
+                 (4294967295, #1 (Leb128.decodeUN 32 (bytes [0xFF,0xFF,0xFF,0xFF,0x0F], 0)))
+      val () = checkLarge "decodeUN allows zero padding"
+                 (3, #1 (Leb128.decodeUN 32 (bytes [0x83,0x80,0x80,0x80,0x00], 0)))
+      val () = checkLebFails "decodeUN 32 unused bits"
+                 (fn () => Leb128.decodeUN 32 (bytes [0xFF,0xFF,0xFF,0xFF,0x1F], 0))
+      val () = checkLebFails "decodeUN 32 six bytes"
+                 (fn () => Leb128.decodeUN 32 (bytes [0x83,0x80,0x80,0x80,0x80,0x00], 0))
+      val () = checkLebFails "decodeUN negative index"
+                 (fn () => Leb128.decodeUN 32 (bytes [0x00], ~1))
+      val () = checkLarge "decodeSN 32 lowest"
+                 (~2147483648, #1 (Leb128.decodeSN 32 (bytes [0x80,0x80,0x80,0x80,0x78], 0)))
+      val () = checkLebFails "decodeSN 32 bad sign extension"
+                 (fn () => Leb128.decodeSN 32 (bytes [0x80,0x80,0x80,0x80,0x70], 0))
+      val () = checkDecodeFails "section size 2^32-1" [0x00,0xFF,0xFF,0xFF,0xFF,0x0F]
+      val () = checkDecodeFails "section size 2^31-1" [0x00,0xFF,0xFF,0xFF,0xFF,0x07]
+      val () = checkDecodeFails "i64.const wider than 64 bits"
+                 (oneFunc [0x00,0x42,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x01,0x1A,0x0B])
+      val () = checkDecodes "table maximum 2^32-1"
+                 [0x04,0x09,0x01,0x70,0x01,0x00,0xFF,0xFF,0xFF,0xFF,0x0F]
+      val () = checkDecodes "custom section" [0x00,0x02,0x01,0x61]
+      val () = checkDecodeFails "truncated custom section" [0x00,0x64]
+      val () = checkDecodeFails "undersized section" [0x01,0x01,0x01,0x60,0x00,0x00,0x00]
+      val () = checkDecodeFails "oversized section" [0x01,0x02,0x00,0x00]
+      val () = checkDecodeFails "repeated section" [0x01,0x01,0x00,0x01,0x01,0x00]
+      val () = checkDecodeFails "sections out of order" [0x03,0x01,0x00,0x01,0x01,0x00]
+      val () = checkDecodes "data count between element and code"
+                 [0x09,0x01,0x00,0x0C,0x01,0x00,0x0A,0x01,0x00,0x0B,0x01,0x00]
+      val () = checkDecodes "one function" (oneFunc [0x00,0x0B])
+      val () = checkDecodeFails "function body ended by else" (oneFunc [0x00,0x05])
+      val () = checkDecodeFails "block ended by else" (oneFunc [0x00,0x02,0x40,0x05,0x0B])
+      val () = checkDecodeFails "undersized function body"
+                 [0x01,0x04,0x01,0x60,0x00,0x00, 0x03,0x02,0x01,0x00,
+                  0x0A,0x04,0x01,0x01,0x00,0x0B]
+      (* 50,000 = [0xD0,0x86,0x03] *)
+      val () = checkDecodes "50000 locals" (oneFunc [0x01,0xD0,0x86,0x03,0x7F,0x0B])
+      val () = checkDecodeFails "50001 locals" (oneFunc [0x01,0xD1,0x86,0x03,0x7F,0x0B])
+      val () = checkDecodeFails "50001 locals over two runs"
+                 (oneFunc [0x02,0xD0,0x86,0x03,0x7F,0x01,0x7E,0x0B])
+
+      (* ============== Imported globals ============== *)
+      val () = section "imported globals"
+      (* imports one i32 global, defines a second as 42; "f" reads global k *)
+      fun importedGlobal k =
+        decodeBody
+          [0x01,0x05,0x01,0x60,0x00,0x01,0x7F,
+           0x02,0x08,0x01,0x01,0x6D,0x01,0x67,0x03,0x7F,0x00,
+           0x03,0x02,0x01,0x00,
+           0x06,0x06,0x01,0x7F,0x00,0x41,0x2A,0x0B,
+           0x07,0x05,0x01,0x01,0x66,0x00,0x00,
+           0x0A,0x06,0x01,0x04,0x00,0x23,k,0x0B]
+      fun checkTrap name (reason, thunk) =
+        checkString name
+          (reason, (ignore (thunk ()); "returned") handle Interp.Trap s => s | e => exnName e)
+      val () = checkVals "defined global follows the import"
+                 ([I32 42], Interp.run (importedGlobal 1, "f", []))
+      val () = checkTrap "imported global traps"
+                 ("imported global unsupported", fn () => Interp.run (importedGlobal 0, "f", []))
+      val () = checkTrap "past the last global"
+                 ("global index out of range", fn () => Interp.run (importedGlobal 2, "f", []))
+
+      (* ============== Start function and arguments ============== *)
+      val () = section "start function"
+      val startWat =
+        "(module (global $g (mut i32) (i32.const 0))\n\
+        \  (func $init i32.const 7 global.set $g)\n\
+        \  (func (export \"get\") (result i32) global.get $g)\n\
+        \  (start $init))\n"
+      val () = checkVals "start runs before the export"
+                 ([I32 7], Interp.run (Wat.parse startWat, "get", []))
+      val () = checkTrap "a trap in start is reported"
+                 ("unreachable",
+                  fn () => Interp.run
+                    (Wat.parse "(module (func $s unreachable) (func (export \"f\")) (start $s))", "f", []))
+
+      val () = section "argument types"
+      val () = checkTrap "i64 passed for i32"
+                 ("argument type mismatch", fn () => Interp.run (om, "eqz", [I64 5]))
+      val () = checkTrap "i32 passed for i64"
+                 ("argument type mismatch", fn () => Interp.run (om, "div64", [I64 5, I32 1]))
+      val () = checkVals "unsigned form of a negative i64 compares as negative"
+                 ([I32 1],
+                  Interp.run
+                    (Wat.parse
+                       "(module (func (export \"lt\") (param i64) (param i64) (result i32)\
+                       \ local.get 0 local.get 1 i64.lt_s))",
+                     "lt", [I64 9223372036854775809, I64 0]))
     in () end
 
   fun run () = (reset (); runAll (); Harness.run ())

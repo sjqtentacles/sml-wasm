@@ -94,4 +94,40 @@ struct
     in
       loop (start, 0w0, 0)
     end
+
+  (* ---- width-limited decode ---- *)
+
+  fun checkLength bits (vec, start) =
+    let
+      val n = Word8Vector.length vec
+      fun loop (i, left) =
+        if left = 0 then raise Leb128 "encoding too long"
+        else if i >= n then raise Leb128 "truncated"
+        else if Word8.andb (Word8Vector.sub (vec, i), 0wx80) = 0w0 then ()
+        else loop (i + 1, left - 1)
+    in
+      if start < 0 then raise Leb128 "negative index"
+      else loop (start, (bits + 6) div 7)
+    end
+
+  (* The unused bits of a full-length final byte must be zero (or copies of
+     the sign bit), which is the same as the value being in range. *)
+  fun decodeUN bits arg =
+    let
+      val () = checkLength bits arg
+      val (v, next) = decodeU arg
+    in
+      if v < IntInf.pow (2, bits) then (v, next)
+      else raise Leb128 "value out of range"
+    end
+
+  fun decodeSN bits arg =
+    let
+      val () = checkLength bits arg
+      val (v, next) = decodeS arg
+      val lim = IntInf.pow (2, bits - 1)
+    in
+      if v >= ~lim andalso v < lim then (v, next)
+      else raise Leb128 "value out of range"
+    end
 end
