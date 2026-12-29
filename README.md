@@ -165,7 +165,7 @@ make all-tests   # both
 make example     # run the demo
 ```
 
-Both compilers report `115 passed, 0 failed`, with byte-identical output.
+Both compilers report `192 passed, 0 failed`, with byte-identical output.
 
 ## Layout
 

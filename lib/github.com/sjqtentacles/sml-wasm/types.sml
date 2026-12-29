@@ -64,12 +64,18 @@ struct
   datatype mut = Const | Var
   type global = { typ : valtype, mut : mut, init : instr list }
 
+  (* The [init] of an imported global.  Its value is not known, so the
+     interpreter traps when it is used. *)
+  val importedGlobalInit = [Unreachable]
+
   datatype exportkind = FuncExport | TableExport | MemExport | GlobalExport
   type export = { name : string, kind : exportkind, index : int }
 
   (* A decoded / parsed module.  [numImportedFuncs] records how many entries
      at the front of the function index space are imported (so a defined
-     function at function index i lives at funcs[i - numImportedFuncs]). *)
+     function at function index i lives at funcs[i - numImportedFuncs]).
+     [globals] is the whole global index space: imported globals come first,
+     marked by [importedGlobalInit]. *)
   type module =
     { types            : functype list
     , funcs            : func list

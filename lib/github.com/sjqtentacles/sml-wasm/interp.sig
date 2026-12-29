@@ -7,10 +7,13 @@
 signature INTERP =
 sig
   (* Raised on a runtime trap: stack/type misuse, division by zero, signed
-     division overflow, out-of-range index, unsupported instruction, etc. *)
+     division overflow, out-of-range index, unsupported instruction, use of
+     an imported function or global, etc. *)
   exception Trap of string
 
-  (* [run (m, name, args)] invokes the exported function called [name]. *)
+  (* [run (m, name, args)] invokes the exported function called [name].
+     Every call works on a fresh instance: globals are initialized and the
+     module's start function, if any, runs first. *)
   val run : WasmAst.module * string * WasmAst.value list -> WasmAst.value list
 
   (* [invoke (m, funcIdx, args)] invokes a function by its index in the

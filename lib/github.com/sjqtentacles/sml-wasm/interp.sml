@@ -59,19 +59,21 @@ struct
   fun asI64 (I64 n) = n
     | asI64 _ = raise Trap "expected an i64 value"
 
-  (* A module instance: the module plus its mutable global store. *)
-  type instance = { m : module, globals : value array }
+  (* A module instance: the module plus its mutable global store, in which
+     NONE marks an imported global (no value available). *)
+  type instance = { m : module, globals : value option array }
 
   fun makeInstance (m : module) : instance =
     let
-      val arr = Array.array (length (#globals m), I32 0)
+      val arr = Array.array (length (#globals m), NONE)
       fun ev (instrs, gi) =
         case instrs of
-          [I32Const k] => I32 k
-        | [I64Const k] => I64 k
+          [I32Const k] => SOME (I32 k)
+        | [I64Const k] => SOME (I64 k)
         | [GlobalGet j] => if j < gi then Array.sub (arr, j)
                            else raise Trap "global initializer references later global"
-        | _ => raise Trap "unsupported global initializer"
+        | _ => if instrs = importedGlobalInit then NONE
+               else raise Trap "unsupported global initializer"
       fun fill (_, []) = ()
         | fill (gi, g :: gs) =
             (Array.update (arr, gi, ev (#init g, gi)); fill (gi + 1, gs))
@@ -94,6 +96,12 @@ struct
       val nparams = length (#params ft)
       val () = if length args = nparams then ()
                else raise Trap "argument count mismatch"
+      (* an i64 is taken by its 64-bit pattern, so callers may pass the
+         unsigned form of a negative number *)
+      fun arg (I32T, v as I32 _) = v
+        | arg (I64T, I64 n) = I64 (s64 n)
+        | arg _ = raise Trap "argument type mismatch"
+      val args = ListPair.map arg (#params ft, args)
 
       fun zero I32T = I32 0 | zero I64T = I64 0
       val locals = Array.fromList (args @ List.map zero (#locals f))
@@ -222,6 +230,31 @@ struct
         | I64GeU  => i64cmp (fn (a, b) => u64 a >= u64 b)
         | _ => raise Trap "internal: non-numeric instruction"
 
+      fun globalAt i =
+        case Array.sub (#globals inst, i)
+             handle Subscript => raise Trap "global index out of range" of
+          SOME v => v
+        | NONE => raise Trap "imported global unsupported"
+
+      (* parameter and result counts of a block signature *)
+      fun blockArity BTEmpty = (0, 0)
+        | blockArity (BTVal _) = (0, 1)
+        | blockArity (BTType i) =
+            let val t = List.nth (#types m, i)
+                        handle Subscript => raise Trap "type index out of range"
+            in (length (#params t), length (#results t)) end
+
+      (* The operand stack below a block that is about to be entered. *)
+      fun below nparams =
+        List.drop (!stack, nparams)
+        handle Subscript => raise Trap "operand stack underflow"
+
+      (* A taken branch keeps the label's top [k] values and drops whatever
+         else the block left above [base]. *)
+      fun unwind (k, base) =
+        stack := (List.take (!stack, k)
+                  handle Subscript => raise Trap "operand stack underflow") @ base
+
       fun execSeq [] = Next
         | execSeq (i :: rest) =
             (case execOne i of Next => execSeq rest | other => other)
@@ -247,28 +280,25 @@ struct
               push v; Next
             end
         | GlobalGet i =>
-            (push (Array.sub (#globals inst, i)
-                   handle Subscript => raise Trap "global index out of range"); Next)
+            (push (globalAt i); Next)
         | GlobalSet i =>
-            ((Array.update (#globals inst, i, pop ())
-              handle Subscript => raise Trap "global index out of range"); Next)
+            (ignore (globalAt i);
+             Array.update (#globals inst, i, SOME (pop ())); Next)
         | I32Const k => (push (I32 k); Next)
         | I64Const k => (push (I64 k); Next)
-        | Block (_, body) =>
-            (case execSeq body of
-               Branch 0 => Next | Branch n => Branch (n - 1) | other => other)
-        | Loop (_, body) =>
-            let fun iter () =
-                  case execSeq body of
-                    Branch 0 => iter ()
-                  | Branch n => Branch (n - 1)
-                  | other => other
+        | Block (bt, body) => execBlock (bt, body)
+        | Loop (bt, body) =>
+            let
+              val (nparams, _) = blockArity bt
+              val base = below nparams
+              fun iter () =
+                case execSeq body of
+                  Branch 0 => (unwind (nparams, base); iter ())
+                | Branch n => Branch (n - 1)
+                | other => other
             in iter () end
-        | If (_, thn, els) =>
-            let val c = popI32 () in
-              case execSeq (if c <> 0 then thn else els) of
-                Branch 0 => Next | Branch n => Branch (n - 1) | other => other
-            end
+        | If (bt, thn, els) =>
+            let val c = popI32 () in execBlock (bt, if c <> 0 then thn else els) end
         | Br n => Branch n
         | BrIf n => if popI32 () <> 0 then Branch n else Next
         | Return => Ret
@@ -283,6 +313,17 @@ struct
             in List.app push results; Next end
         | other => (numeric other; Next)
 
+      and execBlock (bt, body) =
+        let
+          val (nparams, nresults) = blockArity bt
+          val base = below nparams
+        in
+          case execSeq body of
+            Branch 0 => (unwind (nresults, base); Next)
+          | Branch n => Branch (n - 1)
+          | other => other
+        end
+
       val _ = execSeq (#body f)
       val nres = length (#results ft)
       fun takeN (0, _, acc) = acc
@@ -292,7 +333,13 @@ struct
       takeN (nres, !stack, [])
     end
 
-  fun invoke (m, funcIdx, args) = execFn (makeInstance m) (funcIdx, args)
+  fun invoke (m, funcIdx, args) =
+    let
+      val inst = makeInstance m
+      val () = case #start m of
+                 SOME s => ignore (execFn inst (s, []))
+               | NONE => ()
+    in execFn inst (funcIdx, args) end
 
   fun run (m, name, args) =
     case List.find (fn e => #name e = name andalso #kind e = FuncExport)

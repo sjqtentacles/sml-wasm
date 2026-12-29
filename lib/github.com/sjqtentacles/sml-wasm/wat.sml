@@ -21,21 +21,43 @@ struct
   fun toI64 n =
     let val m = IntInf.mod (n, p64) in if m >= p63 then m - p64 else m end
 
-  fun parseIntInf str =
+  (* A whole token as an unsigned number: decimal or 0x hex digits, with `_`
+     allowed between digits only.  NONE for anything else. *)
+  fun scanNat str : IntInf.int option =
+    let
+      val hex = String.isPrefix "0x" str orelse String.isPrefix "0X" str
+      val digits = if hex then String.extract (str, 2, NONE) else str
+      val (base, isDigit) = if hex then (16 : IntInf.int, Char.isHexDigit)
+                            else (10, Char.isDigit)
+      fun value c =
+        IntInf.fromInt (if Char.isDigit c then Char.ord c - Char.ord #"0"
+                        else Char.ord (Char.toLower c) - Char.ord #"a" + 10)
+      fun afterDigit ([], acc) = SOME acc
+        | afterDigit (#"_" :: cs, acc) = needDigit (cs, acc)
+        | afterDigit (cs, acc) = needDigit (cs, acc)
+      and needDigit (c :: cs, acc) =
+            if isDigit c then afterDigit (cs, acc * base + value c) else NONE
+        | needDigit ([], _) = NONE
+    in needDigit (String.explode digits, 0) end
+
+  (* a constant for an N-bit type: from -2^(N-1) up to, not including, 2^N *)
+  fun parseIntInf (str, minusMin, max) =
     let
       val (neg, s) = if String.isPrefix "-" str
                      then (true, String.extract (str, 1, NONE))
                      else if String.isPrefix "+" str
                        then (false, String.extract (str, 1, NONE))
                      else (false, str)
-      val (radix, digits) =
-        if String.isPrefix "0x" s orelse String.isPrefix "0X" s
-        then (StringCvt.HEX, String.extract (s, 2, NONE))
-        else (StringCvt.DEC, s)
-      val v = case StringCvt.scanString (IntInf.scan radix) digits of
-                SOME x => x
-              | NONE => raise Wat ("bad integer literal: " ^ str)
-    in if neg then ~v else v end
+    in
+      case scanNat s of
+        NONE => raise Wat ("bad integer literal: " ^ str)
+      | SOME v =>
+          if (if neg then v > minusMin else v >= max)
+          then raise Wat ("integer literal out of range: " ^ str)
+          else if neg then ~v else v
+    end
+  fun parseI32 str = toI32 (parseIntInf (str, p31, p32))
+  fun parseI64 str = toI64 (parseIntInf (str, p63, p64))
 
   (* Parse an untrusted numeric *index* literal (function/global/local/label
      or export target) with a CHECKED conversion.  Indices are held as `int`,
@@ -43,7 +65,7 @@ struct
      on values > 2^31-1) while Poly/ML's is a wider 63-bit int (so the same
      input silently succeeds) — divergent behaviour on both the parser
      contract and cross-compiler determinism.  We instead scan with
-     `IntInf.fromString` (which never overflows) and bounds-check against a
+     `scanNat` (which never overflows) and bounds-check against a
      FIXED portable literal (2^31-1, the safe i32-index ceiling both
      compilers represent identically — never `Int.maxInt`, which is NONE on
      Poly/ML).  Only after that check does `IntInf.toInt` run, so it can
@@ -51,10 +73,60 @@ struct
      each call site raise its own `Wat` message. *)
   val indexMax : IntInf.int = 2147483647   (* 2^31 - 1 *)
   fun parseIndex str =
-    case IntInf.fromString str of
-      SOME n => if n >= 0 andalso n <= indexMax
+    case scanNat str of
+      SOME n => if n <= indexMax
                 then SOME (IntInf.toInt n) else NONE
     | NONE => NONE
+
+  (* UTF-8 encoding of a Unicode scalar value *)
+  fun utf8 code =
+    let
+      fun tail n = Char.chr (128 + n mod 64)
+    in
+      String.implode
+        (if code < 0x80 then [Char.chr code]
+         else if code < 0x800 then [Char.chr (0xC0 + code div 64), tail code]
+         else if code < 0x10000 then
+           [Char.chr (0xE0 + code div 4096), tail (code div 64), tail code]
+         else
+           [Char.chr (0xF0 + code div 262144), tail (code div 4096),
+            tail (code div 64), tail code])
+    end
+
+  (* Decode the string escape whose character after the backslash is at [i];
+     returns the index past it and the bytes it stands for. *)
+  fun escape (s, i) =
+    let
+      val n = String.size s
+      fun bad () = raise Wat "bad escape in string literal"
+      fun hexByte () =
+        if i + 1 < n andalso Char.isHexDigit (String.sub (s, i))
+           andalso Char.isHexDigit (String.sub (s, i + 1))
+        then case scanNat ("0x" ^ String.substring (s, i, 2)) of
+               SOME b => (i + 2, String.str (Char.chr (IntInf.toInt b)))
+             | NONE => bad ()
+        else bad ()
+      fun unicode () =
+        let
+          val rest = Substring.extract (s, i + 1, NONE)
+          val (digits, close) = Substring.splitl (fn c => c <> #"}") rest
+        in
+          if Substring.isPrefix "{" rest andalso Substring.size close > 0 then
+            case scanNat ("0x" ^ Substring.string (Substring.triml 1 digits)) of
+              SOME c =>
+                if c < 0xD800 orelse (c >= 0xE000 andalso c <= 0x10FFFF)
+                then (i + 2 + Substring.size digits, utf8 (IntInf.toInt c))
+                else bad ()
+            | NONE => bad ()
+          else bad ()
+        end
+    in
+      case String.sub (s, i) of
+        #"n" => (i + 1, "\n") | #"t" => (i + 1, "\t") | #"r" => (i + 1, "\r")
+      | #"\"" => (i + 1, "\"") | #"'" => (i + 1, "'") | #"\\" => (i + 1, "\\")
+      | #"u" => unicode ()
+      | _ => hexByte ()
+    end
 
   (* ---- tokenizer ---- *)
   fun tokenize s =
@@ -88,10 +160,8 @@ struct
                   else let val d = String.sub (s, j) in
                     if d = #"\"" then (j + 1, String.implode (List.rev cs))
                     else if d = #"\\" andalso j + 1 < n then
-                      let val e = String.sub (s, j + 1)
-                          val ch = case e of #"n" => #"\n" | #"t" => #"\t"
-                                          | #"r" => #"\r" | _ => e
-                      in rd (j + 2, ch :: cs) end
+                      let val (next, text) = escape (s, j + 1)
+                      in rd (next, List.revAppend (String.explode text, cs)) end
                     else rd (j + 1, d :: cs)
                   end
                 val (j, str) = rd (i + 1, [])
@@ -185,7 +255,7 @@ struct
     | _ => NONE
 
   (* parse a linear instruction stream into an instr list *)
-  fun parseBody (items, localOf, funcOf, globalOf) =
+  fun parseBody (items, localOf, funcOf, globalOf, blockType) =
     let
       val toks = ref items
       fun adv () = case !toks of x :: xs => (toks := xs; x)
@@ -213,12 +283,20 @@ struct
           SOME (A a) => if String.isPrefix "$" a then (ignore (adv ()); SOME a) else NONE
         | _ => NONE
       fun readBlockType () =
-        case peekTok () of
-          SOME (L (A "result" :: rest)) =>
-            (ignore (adv ());
-             case rest of [] => BTEmpty | t :: _ => BTVal (parseValtype t))
-        | SOME (L (A "param" :: _)) => (ignore (adv ()); BTEmpty)
-        | _ => BTEmpty
+        let
+          fun decls (ps, rs) =
+            case peekTok () of
+              SOME (L (A "param" :: rest)) =>
+                (ignore (adv ()); decls (ps @ List.map parseValtype rest, rs))
+            | SOME (L (A "result" :: rest)) =>
+                (ignore (adv ()); decls (ps, rs @ List.map parseValtype rest))
+            | _ => (ps, rs)
+        in
+          case decls ([], []) of
+            ([], []) => BTEmpty
+          | ([], [t]) => BTVal t
+          | sign => BTType (blockType sign)
+        end
 
       fun seq labels =
         let
@@ -269,8 +347,8 @@ struct
         | "local.tee"  => LocalTee  (localRef  (atomArg ()))
         | "global.get" => GlobalGet (globalRef (atomArg ()))
         | "global.set" => GlobalSet (globalRef (atomArg ()))
-        | "i32.const"  => I32Const (toI32 (parseIntInf (atomArg ())))
-        | "i64.const"  => I64Const (toI64 (parseIntInf (atomArg ())))
+        | "i32.const"  => I32Const (parseI32 (atomArg ()))
+        | "i64.const"  => I64Const (parseI64 (atomArg ()))
         | _ => (case simpleOp kw of
                   SOME i => i
                 | NONE => raise Wat ("unknown instruction: " ^ kw))
@@ -280,7 +358,7 @@ struct
                           | _ => raise Wat ("unmatched '" ^ term ^ "'")
     in body end
 
-  fun parseFunc (rest0, myIdx, funcOf, globalOf) =
+  fun parseFunc (rest0, myIdx, funcOf, globalOf, blockType) =
     let
       val rest1 = case rest0 of
                     (A nm) :: r => if String.isPrefix "$" nm then r else rest0
@@ -297,7 +375,7 @@ struct
         let fun go (_, []) = NONE
               | go (i, (n, _) :: xs) = if n = SOME name then SOME i else go (i + 1, xs)
         in go (0, localEnv) end
-      val body = parseBody (bodyItems, localOf, funcOf, globalOf)
+      val body = parseBody (bodyItems, localOf, funcOf, globalOf, blockType)
       val ft  = { params = List.map #2 params, results = results }
       val fdef = { typeIdx = myIdx, locals = List.map #2 locals, body = body }
     in (ft, fdef, inlExps) end
@@ -323,8 +401,8 @@ struct
                    else (case parseIndex g of SOME i => i | NONE => raise Wat "bad global index")
       val init =
         case rest3 of
-          [L (A "i32.const" :: [A k])] => [I32Const (toI32 (parseIntInf k))]
-        | [L (A "i64.const" :: [A k])] => [I64Const (toI64 (parseIntInf k))]
+          [L (A "i32.const" :: [A k])] => [I32Const (parseI32 k)]
+        | [L (A "i64.const" :: [A k])] => [I64Const (parseI64 k)]
         | [L (A "global.get" :: [A g])] => [GlobalGet (gref g)]
         | _ => raise Wat "unsupported global initializer (expected a constant)"
     in ({ typ = typ, mut = mut, init = init }, inlExps) end
@@ -355,6 +433,13 @@ struct
       fun funcOf name   = Option.map #1 (List.find (fn (_, n) => n = SOME name) fnames)
       fun globalOf name = Option.map #1 (List.find (fn (_, n) => n = SOME name) gnames)
 
+      (* Block signatures with parameters or several results need a type entry
+         of their own; these follow the one-per-function types. *)
+      val blockTypes = ref ([] : functype list)
+      fun blockType (ps, rs) =
+        (blockTypes := { params = ps, results = rs } :: !blockTypes;
+         length fnames + length (!blockTypes) - 1)
+
       fun refTop (byName, what) r =
         if String.isPrefix "$" r
         then (case byName r of SOME i => i | NONE => raise Wat ("unknown " ^ what ^ ": " ^ r))
@@ -370,11 +455,11 @@ struct
 
       fun build (items, fi, gi, types, funcs, globs, exps, start) =
         case items of
-          [] => { types = List.rev types, funcs = List.rev funcs
+          [] => { types = List.rev types @ List.rev (!blockTypes), funcs = List.rev funcs
                 , globals = List.rev globs, exports = List.rev exps
                 , start = start, numImportedFuncs = 0 }
         | (L (A "func" :: rest)) :: more =>
-            let val (ft, fdef, inl) = parseFunc (rest, fi, funcOf, globalOf)
+            let val (ft, fdef, inl) = parseFunc (rest, fi, funcOf, globalOf, blockType)
             in build (more, fi + 1, gi, ft :: types, fdef :: funcs, globs,
                       List.revAppend (inl, exps), start) end
         | (L (A "global" :: rest)) :: more =>
