@@ -558,6 +558,77 @@ struct
                        "(module (func (export \"lt\") (param i64) (param i64) (result i32)\
                        \ local.get 0 local.get 1 i64.lt_s))",
                      "lt", [I64 9223372036854775809, I64 0]))
+
+      (* ============== Malformed text and block labels ============== *)
+      val () = section "wat rejects what it cannot read"
+      val f = "(func $f (result i32) i32.const 1)"
+      fun rejects name src = checkWatFails name (fn () => Wat.parse src)
+      fun exportNames src = List.map #name (#exports (Wat.parse src))
+      val () = rejects "extra item in an export" ("(module " ^ f ^ " (export \"f\" (func $f) junk))")
+      val () = rejects "export without a target" ("(module " ^ f ^ " (export \"f\"))")
+      val () = rejects "export without a name" ("(module " ^ f ^ " (export (func $f)))")
+      val () = rejects "extra item in a start" "(module (func $f) (start $f $f))"
+      val () = rejects "empty start" "(module (func $f) (start))"
+      val () = rejects "two starts" "(module (func $f) (start $f) (start $f))"
+      val () = rejects "misspelt field" "(module (fnuc))"
+      val () = rejects "bare word in a module" "(module (func) junk)"
+      val () = rejects "string in a module" "(module \"junk\")"
+      val () = rejects "empty field" "(module ())"
+      val () = rejects "second module" "(module) (module)"
+      val () = rejects "bare word after the module" "(module) junk"
+      val () = rejects "unterminated comment" "(module) (; open"
+      val () = rejects "unterminated nested comment" "(module) (; (; ;)"
+      val () = rejects "comment ending in ;" "(module) (; ;"
+      val () = rejects "stray semicolon" "(module ; (func))"
+      val () = rejects "two types for one named param" "(module (func (param $x i32 i64)))"
+      val () = rejects "raw newline in a string" "(module (func (export \"a\nb\")))"
+      val () = rejects "raw DEL in a string" "(module (func (export \"a\127b\")))"
+      val () = checkStringList "module name, comments and ignored fields"
+                 (["f"], exportNames
+                   ("(; a (; b ;) ;) (module $m (type (func)) (memory 1) (table 1 funcref)\
+                    \ (elem) (data) " ^ f ^ " (export \"f\" (func $f))) ;; end"))
+
+      val () = checkStringList "tag and rec fields are ignored"
+                 (["f"], exportNames
+                   ("(module (rec (type $t (func))) (tag $e (param i32)) " ^ f
+                    ^ " (export \"f\" (func $f)))"))
+      val () = checkStringList "annotations are ignored"
+                 (["f"], exportNames
+                   ("(@a) (module (@custom \"x\" \"y\") " ^ f
+                    ^ " (@b (c \"d\") e) (export \"f\" (func $f))) (@producers)"))
+      val () = rejects "annotation without a name" ("(module (@ x) " ^ f ^ ")")
+      val () = rejects "only an annotation" "(@module)"
+
+      val () = section "labels after end and else"
+      fun runBody body =
+        Interp.run (Wat.parse ("(module (func (export \"f\") (result i32) " ^ body ^ "))"), "f", [])
+      val () = checkVals "end of a block"
+                 ([I32 1], runBody "block $a (result i32) i32.const 1 end $a")
+      val () = checkVals "end of a loop"
+                 ([I32 2], runBody "loop $a (result i32) i32.const 2 end $a")
+      val () = checkVals "else and end of an if"
+                 ([I32 4], runBody "i32.const 0 if $a (result i32) i32.const 3 else $a i32.const 4 end $a")
+      val () = checkVals "end of an if without else"
+                 ([I32 5], runBody "i32.const 1 if $a nop end $a i32.const 5")
+      fun badLabel name body = checkWatFails name (fn () => runBody body)
+      val () = badLabel "wrong label after end" "block $a (result i32) i32.const 1 end $b"
+      val () = badLabel "outer label after inner end"
+                 "block $a (result i32) block $b nop end $a i32.const 1 end $a"
+      val () = badLabel "label after end of an unnamed block" "block (result i32) i32.const 1 end $a"
+      val () = badLabel "wrong label after else"
+                 "i32.const 0 if $a (result i32) i32.const 3 else $b i32.const 4 end"
+
+      val () = section "leb128 signed, large negatives"
+      val () = checkIntList "s -(2^63-1)"
+                 ([0x81,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x7F],
+                  Leb128.encodeSList (~9223372036854775807))
+      val () = checkIntList "s -(2^63)-1"
+                 ([0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x7E],
+                  Leb128.encodeSList (~9223372036854775809))
+      val () = List.app
+        rtS
+        [~9223372036854775807, ~9223372036854775809, ~4611686018427387905,
+         1 - IntInf.pow (2, 70), ~1 - IntInf.pow (2, 70)]
     in () end
 
   fun run () = (reset (); runAll (); Harness.run ())
